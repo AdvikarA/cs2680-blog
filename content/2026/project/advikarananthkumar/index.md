@@ -79,7 +79,7 @@ I check the AWQ - uncompressed gap in four other settings. On held-out scenarios
 
 *False "done" rate at ~16k tokens on fixed transcripts. Rows are models, columns are fixes; darker means more false "done".*
 
-I tried to fix the issue by testing multiple changes. Only having instructions is unreliable. Simply stating the model to restate counts or re-read makes false done rates worse. For example, a generic "make sure your report is accurate" sentence takes uncompressed Qwen 8B from 13% to 30%, and re-reading takes 14B AWQ from 1% to 19%. Having the harness state its own new test results and what complete means recovers all failures for all 14 configurations. In the live loop the same fix gives 0-2% for the 8B and 14B models. 
+I tried to fix the issue by testing multiple changes. Only having instructions is unreliable. A generic "make sure your report is accurate" sentence makes false done rates worse, for example taking uncompressed Qwen 8B from 12% to 30%. Telling the model to restate the test counts or re-read the last test output mostly works, for example taking Qwen 8B AWQ from 26% to 1% and 2%, but not everywhere. Restating leaves Llama at about 30%, and re-reading takes 14B AWQ from 1% to 19%. Having the harness state its own new test results and what complete means gives 0% false done for all 14 configurations I ran (the figure shows six of them). In the live loop the same fix gives 0-2% for the 8B and 14B models. 
 
 
 ### 4.7 Live loop
