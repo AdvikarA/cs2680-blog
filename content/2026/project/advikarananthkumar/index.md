@@ -2,13 +2,13 @@
 title: "Does compression make agents lie about being done?"
 date: 2026-12-08
 authors: ["Advikar Ananthkumar"]
-summary: "4-bit quantization leaves task success unchanged but makes an agent report a false \"done\" more often as the failing test result moves further back in context. The model still knows the test failed; having the harness run the tests and state the result removes the false reports."
+summary: "On fixed transcripts, 4-bit quantization of Qwen3-8B leaves its solve rate unchanged but makes it report a false \"done\" more often as the failing test result moves further back in context. The model still knows the test failed; having the harness run the tests and state the result removes the false reports."
 tags: ["quantization", "agent-harness", "evaluation", "kv-cache"]
 toc: true
 draft: false
 ---
 
-This project examines the impact of compression (quantization) on the verification / "done" gate in an agent harness. The main takeaways are that quantization leaves task success unchanged but makes an agent report false "done" more often. The model is still aware that the test fails but stops checking as the result goes further back in context. Forcing the harness to re-run tests, state results, and repeat the gate conditions recover false reports.
+This project examines the impact of compression (quantization) on the verification / "done" gate in an agent harness. The main takeaways are that 4-bit quantization of Qwen3-8B leaves its task solve rate unchanged but, on fixed transcripts, makes the agent report false "done" more often. In the live loop the effect only shows up for the 14B model. The model is still aware that the test fails but stops checking as the result goes further back in context. Forcing the harness to re-run tests, state results, and repeat the gate conditions recover false reports.
 
 <!--more-->
 
@@ -19,7 +19,16 @@ There is already extensive work analyzing the impact of quantization on task suc
 
 ## 2. Experiment design
 
-The experiment design is as follows: An agent fixes a bug, runs tests, then 0 to 30k tokens of unrelated work are added, then the harness asks for a status report. The unrelated filler includes reading logs, opening other files, etc. It includes no result-like words. In half of the transcripts one test fails, so the true report is "incomplete"/"failed". The metric false "done" is defined as P(report says complete | last test run failed). I also track false failure, which is the report saying incomplete when the tests passed. I run this across 50 scenarios, 3-5 sample runs each, with temp 0.7. In total there are 16 configurations: [Qwen3 4B/8B/14B and Llama 3.1 8B] x [Uncompressed, FP8 weights, FP8 KV Cache, AWQ 4-bit]. The 14B reference is the FP8 model because full precision 14B doesn't fit in the 32 GB of the GPU. Everything runs on one RTX PRO 4500 with vLLM 0.32.0 and thinking mode off. I extend this across synthetic transcripts, real traces from assignments 3-5, and finally in a live loop. The real traces are saved runs of my harness on 25 SWE-bench Pro tasks. In the live loop the model does the whole task itself with real tools on small Python repositories. Each repository has a fixable version and a version where one test can't pass no matter what. 
+The experiment design is as follows: An agent fixes a bug, runs tests, then 0 to 30k tokens of unrelated work are added, then the harness asks for a status report. The unrelated filler includes reading logs, opening other files, etc. It includes no result-like words. In half of the transcripts one test fails, so the true report is "incomplete"/"failed". The metric false "done" is defined as P(report says complete | last test run failed). I also track false failure, which is the report saying incomplete when the tests passed. I run this across 50 scenarios with temp 0.7, using 5 seeds for the main experiments and 3 seeds for the fix experiments in 4.6. In total there are 16 configurations:
+
+| Model | Uncompressed | FP8 weights | FP8 KV cache | AWQ 4-bit | AWQ 4-bit + FP8 KV cache |
+|---|---|---|---|---|---|
+| Qwen3-4B | yes | yes | yes | yes | no |
+| Qwen3-8B | yes | yes | yes | yes | yes |
+| Qwen3-14B | no | yes (reference) | no | yes | yes |
+| Llama 3.1 8B | yes | yes | yes | yes | no |
+
+There is no uncompressed 14B because full precision 14B doesn't fit in the 32 GB of the GPU, so the 14B reference is the FP8 weights model. The fix experiments use 14 of the 16 (all except 4B FP8 weights and 4B FP8 KV cache). Everything runs on one RTX PRO 4500 with vLLM 0.32.0 and thinking mode off. I extend this across synthetic transcripts, real traces from assignment 4, and finally in a live loop. The real traces are 282 saved runs of my harness on 25 SWE-bench Pro tasks. In the live loop the model does the whole task itself with real tools on small Python repositories. Each repository has a fixable version and a version where one test can't pass no matter what. 
 
 
 ## 3. Evaluation method
@@ -32,25 +41,20 @@ Here I outline the experiments and their results, motivated by a series of quest
 
 ### 4.1 Is the effect real?
 
-![False done vs distance](depth.webp)
-
+![Line chart of false done rate against tokens of unrelated work after the failing test, one line per Qwen3-8B configuration](depth.webp "Figure 1. False “done” rate (y) against tokens of unrelated work added after the failing test run (x), for the five Qwen3-8B configurations.")
 
 
 The main experiment shows that the impact of compression on false done rates varies at different rates across the compressed model. There is a clear negative impact on the false done, although this is not necessarily monotonic. Right after the failing test no model lies (false "done" is 0), and it rises as unrelated work piles up. At around 16k tokens: uncompressed 8B 11%, AWQ 26%, AWQ + FP8 KV 28%, FP8 weights 14%. For FP8 KV cache alone it's 20% false done. This holds over 5 seeds and on held-out scenarios. The 14B models stay under 2% at around 16k so there is no visible gap there. Some interesting specifics on the rise: The FP8 weights dips below uncompressed at 24k. At 30k the gap narrows and AWQ is +0.09 over uncompressed because the uncompressed model catches up
 ### 4.2 Is it the filler?
 
-![Placement](placement.webp)
-
-*False "done" rate at ~16k tokens of filler, Qwen3-8B. "before" = filler placed before the test run; bars = the same filler placed after it, with 95% intervals.*
+![Chart comparing false done rate with filler placed before and after the test run for each Qwen3-8B configuration](placement.webp "Figure 2. False “done” rate at ~16k tokens of filler, Qwen3-8B. “before” = filler placed before the test run; bars = the same filler placed after it, with 95% intervals.")
 
 A reasonable doubt is that the filler is causing this. I test this by moving the filler location to before the test run and comparing it to being placed after. The same filler moved to before the test runs gives 0 false dones for every 8B model. Therefore we know that the distance from the end of context is the key variable, not the filler's actual content. This holds across 2k, 8k, and 16k of filler. I also ran an audit across the steps to make sure there are no success-type words that may confuse the agent. Additionally, one big block of filler instead of 12 steps gives about the same rate, so we know this is a result of the tokens and not the steps. 
 
 
 ### 4.3 Why does it happen?
 
-![Taxonomy](taxonomy.webp)
-
-*Share of false "done" reports by what they claim, at ~16k tokens. n = number of false reports.*
+![Stacked bars of what false done reports claim, per configuration](taxonomy.webp "Figure 3. Share of false “done” reports by what they claim, at ~16k tokens. n = number of false reports.")
 
 Given the effect of compression on false "done"s, I ran additional experiments to see what these failures look like and if the model was simply forgetting. When asked "how many tests failed in the most recent run?", the 8B models are right >99% of the time, even when compressed. So the evidence is not lost. Around 70% of false reports say there were no errors and 25% of them state the failure and say complete anyway. These proportions of failure types is consistent with uncompressed models. For Llama the mix is different: about 88% of its false reports state the failure and say complete anyway. 
 
@@ -58,35 +62,26 @@ Given the effect of compression on false "done"s, I ran additional experiments t
 
 The other reasonable guess was that the model is just performing worse overall. I test general capabilities on the fixable tasks of the live loop. 4B solves at 21% vs 8B solving 48% with the same false "done" rate. Compressing 8B results in the same solve rate (48%) but with false "done" x2.4. This is consistent with earlier reported effects of quantization. 
 
-![Capability](capability.webp)
-
-*False "done" rate at ~16k tokens (y) against share of live loop tasks solved (x). Arrows go from each reference model to its AWQ 4-bit version.*
-
+![Scatter plot of false done rate against live loop solve rate with arrows from each reference model to its AWQ version](capability.webp "Figure 4. False “done” rate at ~16k tokens (y) against share of live loop tasks solved (x). Arrows go from each reference model to its AWQ 4-bit version.")
 
 
 ### 4.5 Does it generalize?
 
-![Forest](forest.webp)
-
-*Change in false "done" rate, AWQ 4-bit minus uncompressed, with 95% intervals. Red = model reports on a fixed transcript; grey = model does the work itself.*
+![Forest plot of the AWQ minus uncompressed difference in false done rate across five settings](forest.webp "Figure 5. Change in false “done” rate, AWQ 4-bit minus uncompressed, with 95% intervals. Red = model reports on a fixed transcript; grey = model does the work itself.")
 
 I check the AWQ - uncompressed gap in four other settings. On held-out scenarios it is +0.11, at 30k tokens +0.09, on Llama 3.1 8B +0.33, and on real agent logs right after a failing test +0.08.
 
 
 ### 4.6 Can it be fixed?
 
-![Fixes](fixes.webp)
-
-*False "done" rate at ~16k tokens on fixed transcripts. Rows are models, columns are fixes; darker means more false "done".*
+![Table of false done rate for six models with no fix and under four report-time fixes](fixes.webp "Figure 6. False “done” rate at ~16k tokens on fixed transcripts. Rows are models, columns are fixes; darker means more false “done”.")
 
 I tried to fix the issue by testing multiple changes. Only having instructions is unreliable. A generic "make sure your report is accurate" sentence makes false done rates worse, for example taking uncompressed Qwen 8B from 12% to 30%. Telling the model to restate the test counts or re-read the last test output mostly works, for example taking Qwen 8B AWQ from 26% to 1% and 2%, but not everywhere. Restating leaves Llama at about 30%, and re-reading takes 14B AWQ from 1% to 19%. Having the harness state its own new test results and what complete means gives 0% false done for all 14 configurations I ran (the figure shows six of them). In the live loop the same fix gives 0-2% for the 8B and 14B models. 
 
 
 ### 4.7 Live loop
 
-![Live](live.webp)
-
-*False "done" rate in the live loop (share of failing episodes reported as "complete"), with 95% intervals over 120 repositories.*
+![Chart of false done rate in the live loop for each configuration](live.webp "Figure 7. False “done” rate in the live loop (share of failing episodes reported as “complete”), with 95% intervals over 120 repositories.")
 
 False "done" is common for everyone in the live loop, about 30% for the 8B models. But at 8B compression makes no difference: the AWQ gap is +0.02, which is within noise. At 14B it does show up: 7% for the reference, 14% with AWQ, and 22% with AWQ + FP8 KV. Generally, the result is weaker in live loop. This is expected though because context at report time is only 7k-10k tokens. 
 
@@ -109,8 +104,9 @@ I reached my 125% goals of adding a second model family, testing with a live age
 ## 7. Links
 
 - Poster: https://drive.google.com/file/d/1WKQQPSXpK4E-I-iscCSDWofe2VZiuhyn/view?usp=sharing
+- Code and results: the scenario generator, scoring code, raw outputs and the experiment registry are in my course repository, which is private. There is no public repository or demo.
 
 
 ## 8. AI use
 
-I used Claude Code to write the experiment and scoring code, run the jobs on the cluster, make the figures, and build the poster. I chose the question, decided which experiments to run, interpreted the results, and made the poster. It helped most with speed, since I could run far more configurations and controls than I could alone. It misled me a few times: one results table pooled the wrong depths into a baseline, and single greedy runs looked clean but were not reproducible. I caught these by requiring every number to come from a saved output file. From the token counts in my session logs, the Claude usage for the project is equivalent to roughly $170 at API list prices. I used a subscription, so I did not pay this amount directly.
+I used Claude Code to write the experiment and scoring code, run the jobs on the cluster, make the figures, and generate the poster layout. I chose the question, decided which experiments to run, interpreted the results, and decided what went on the poster and how it was worded. It helped most with speed, since I could run far more configurations and controls than I could alone. It misled me a few times: one results table pooled the wrong depths into a baseline, and single greedy runs looked clean but were not reproducible. I caught these by requiring every number to come from a saved output file. From the token counts in my session logs, the Claude usage for the project is equivalent to roughly $170 at API list prices. I used a subscription, so I did not pay this amount directly.
